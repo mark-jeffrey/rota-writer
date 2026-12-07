@@ -40,7 +40,8 @@ optional_sheets <- list(
   patterns = tibble::tibble(pattern_id = character(), slot = character(), days = character(),
                             open_to = character()),
   preferences = tibble::tibble(doctor_id = character(), preference = character(),
-                               value = character(), weight = numeric()),
+                               value = character(), weight = numeric(),
+                               start_date = as.Date(character()), end_date = as.Date(character())),
   sequences = tibble::tibble(from_shift = character(), to_shift = character(),
                              days_after = numeric(), weight = numeric()),
   pattern_sequences = tibble::tibble(from_pattern = character(), to_pattern = character(),
@@ -48,15 +49,21 @@ optional_sheets <- list(
   block_rest = tibble::tibble(pattern_id = character(), shifts = character(),
                               rest_before_h = numeric(), rest_after_h = numeric()),
   fair_shares = tibble::tibble(share_id = character(), shifts = character(), day_types = character(),
-                               measure = character(), weight = numeric())
+                               measure = character(), weight = numeric()),
+  apart = tibble::tibble(doctor_a = character(), doctor_b = character(), shifts = character()),
+  share_targets = tibble::tibble(doctor_id = character(), share_id = character(), target = numeric())
 )
 
 # Columns a sheet may leave out, and their values when it does
 optional_columns <- list(
   staff = list(grade = NA_character_, pool = NA_character_, contracted_hours = NA_real_,
                ltft_fixed_day_off = NA_character_, nights_exempt = FALSE, opted_out_wtr = FALSE,
-               weekend_one_in = NA_real_),
+               weekend_one_in = NA_real_, consec_weekends_ok = FALSE,
+               consec_night_weeks_ok = FALSE),
+  requests = list(firm = FALSE),
+  preferences = list(start_date = as.Date(NA), end_date = as.Date(NA)),
   cover = list(pa = NA_real_),
+  fair_shares = list(hard_within = NA_real_),
   shifts = list(is_long = FALSE, is_late = FALSE, covers = NA_character_, open_to = "all",
                 label = NA_character_, area = NA_character_)
 )
@@ -177,7 +184,9 @@ rule_registry <- function() {
     # Soft rules (R/soft.R)
     rule_entry("PLACEMENT_AVOID", \(ctx) placement_avoid_part(ctx$x, ctx$inputs)),
     rule_entry("LEAVE_REQUESTED", \(ctx) leave_requested_part(ctx$x, ctx$inputs)),
-    rule_entry("REQUESTS", \(ctx) requests_part(ctx$x, ctx$weekend, ctx$inputs), check_requests),
+    rule_entry("REQUESTS", \(ctx) requests_part(ctx$x, ctx$weekend, ctx$inputs)),
+    # Firm requests are applied in shift_vars() by leaving variables out
+    rule_entry(c("REQUESTS", "REQUESTS_FIRM"), check = check_requests),
     rule_entry("SKILL_MIX", \(ctx) skill_mix_part(ctx$x, ctx$inputs), check_skill_mix),
     rule_entry("WEEKEND_TARGET", \(ctx) weekend_target_part(ctx$weekend, ctx$inputs)),
     rule_entry("SINGLE_NIGHT", \(ctx) single_night_part(ctx$x, ctx$inputs, ctx$n_days)),
@@ -198,12 +207,17 @@ rule_registry <- function() {
     rule_entry("BLOCK_REST", \(ctx) block_rest_part(ctx$x, ctx$inputs), check_block_rest),
     rule_entry("CONSEC_NIGHT_WEEKS", \(ctx) consec_night_weeks_part(ctx$x, ctx$inputs),
                check_consec_night_weeks),
+    rule_entry("CONSEC_WEEKENDS", \(ctx) consec_weekends_part(ctx$weekend, ctx$inputs),
+               check_consec_weekends),
+    rule_entry("ONCALL_WEEKS", \(ctx) oncall_weeks_part(ctx$x, ctx$inputs), check_oncall_weeks),
+    rule_entry("APART", \(ctx) apart_part(ctx$x, ctx$inputs), check_apart),
     rule_entry("PREFERENCES", \(ctx) preferences_part(ctx$x, ctx$inputs), check_preferences),
     rule_entry("FAIR_ONCALL", \(ctx) fair_part(filter(ctx$x, is_on_call), ctx$inputs, "FAIR_ONCALL")),
     rule_entry("FAIR_NIGHTS", \(ctx) fair_part(filter(ctx$x, is_night), ctx$inputs, "FAIR_NIGHTS")),
     rule_entry("FAIR_WEEKENDS", \(ctx) fair_part(ctx$weekend, ctx$inputs, "FAIR_WEEKENDS")),
     rule_entry("FAIR_SLOTS", \(ctx) fair_part(slot_items(ctx$x, ctx$inputs), ctx$inputs, "FAIR_SLOTS")),
-    rule_entry("FAIR_SHARES", \(ctx) fair_shares_part(ctx$x, ctx$inputs)),
+    rule_entry(c("FAIR_SHARES", "SHARE_LIMITS"), \(ctx) fair_shares_part(ctx$x, ctx$inputs),
+               check_share_limits),
     rule_entry("HOURS_TARGET", \(ctx) hours_target_part(ctx$x, ctx$inputs), check_hours_target),
     rule_entry("NORMAL_DAY_SPREAD", \(ctx) normal_day_spread_part(ctx$x, ctx$inputs),
                check_normal_day_spread)
@@ -225,16 +239,37 @@ slot_items <- function(x, inputs) {
     mutate(group = slot)
 }
 
+# What each doctor's fair share of each fair_shares row is in proportion to
+# (`basis`): their target in the share_targets sheet for a row listed there
+# (0 for a doctor with no target), else WTE x weeks in post. Targets are
+# scaled to what the rota needs, so only their proportions matter.
+share_basis <- function(inputs) {
+  members <- fair_share_members(inputs) |>
+    left_join(select(inputs$staff, doctor_id, wte, start_date, end_date), by = "doctor_id") |>
+    mutate(basis = wte * as.numeric(pmin(end_date, inputs$period$end) -
+                                      pmax(start_date, inputs$period$start) + 1) / 7) |>
+    select(doctor_id, share_id, basis)
+  targets <- filter(inputs$share_targets, !is.na(doctor_id), !is.na(share_id))
+  members |>
+    left_join(select(targets, doctor_id, share_id, target), by = c("doctor_id", "share_id")) |>
+    mutate(basis = if_else(share_id %in% targets$share_id, coalesce(target, 0), basis)) |>
+    select(-target)
+}
+
 # The fair_shares sheet, one row per share, cover slot and day type it
 # counts. Blank shifts means every on-call slot; blank day_types every day
 # type. `size` is what one slot filled counts for: 1, or its PA value from
 # the cover sheet's pa column.
 fair_share_slots <- function(inputs) {
   split <- \(x) stringr::str_trim(unlist(stringr::str_split(x, ";")))
-  inputs$fair_shares |>
+  shares <- inputs$fair_shares
+  if (!"hard_within" %in% names(shares)) {
+    shares$hard_within <- NA_real_
+  }
+  shares |>
     filter(!is.na(share_id)) |>
     transmute(
-      share_id, measure = coalesce(measure, "count"), weight = coalesce(weight, 1),
+      share_id, measure = coalesce(measure, "count"), weight = coalesce(weight, 1), hard_within,
       slot = map(shifts, \(s) if (is_blank(s)) on_call_slots(inputs) else split(s)),
       day_type = map(day_types, \(d) if (is_blank(d)) c("weekday", "weekend", "bank_holiday") else split(d))
     ) |>

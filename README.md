@@ -324,8 +324,8 @@ and when:
 
 | Colour | Group | Sheets |
 |---|---|---|
-| Green | **Edit each rota**: change for each rota period | `settings`, `staff`, `placements`, `leave`, `requests`, `preferences` |
-| Orange | **Rules and weights**: tune with care; the shaded `value`, `weight` and `enabled` columns are the ones to change | `rules`, `fair_shares` |
+| Green | **Edit each rota**: change for each rota period | `settings`, `staff`, `placements`, `leave`, `requests`, `preferences`, `apart` |
+| Orange | **Rules and weights**: tune with care; the shaded `value`, `weight` and `enabled` columns are the ones to change | `rules`, `fair_shares`, `share_targets` |
 | Grey | **Set up once**, with the rule set | `grades`, `shifts`, `cover`, `placement_roles`, `skill_mix`, `patterns`, `sequences`, `pattern_sequences`, `block_rest`, `bank_holidays` |
 
 Hover over a column heading for a note on what goes in it. Drop-downs list the allowed values:
@@ -346,7 +346,7 @@ rule off, so set `enabled` to `N` to switch a rule off.
 | `staff` | One row per doctor: grade, staffing `pool`, WTE, contracted hours, LTFT fixed day off, start and end in post, nights-exempt, WTR opt-out, competencies (`can_*`) |
 | `placements` | Training placement blocks, with dates |
 | `leave` | Leave periods: type (`annual`, `study`, `parental`, `exam`) and status (`approved` is hard, `requested` is soft) |
-| `requests` | One-off preferences on a date (`no_oncall`, `no_night`, `no_weekend`, `prefer_oncall`), with a weight each |
+| `requests` | One-off preferences on a date (`no_oncall`, `no_night`, `no_day`, `no_weekend`, `prefer_oncall`), with a weight each, or firm (optional `firm` column, `Y`: never broken) |
 | `rules` | Every rule: `rule_id`, description, parameter value, `hard`/`soft`, weight, enabled |
 | `grades` | Grade → seniority `rank`, for skill-mix rules |
 | `shifts` | Shift code, role, type (`normal_day`/`long_day`/`night`), start, end, hours, and flags (`is_on_call`, `is_night`, `is_long`, `is_late`) |
@@ -374,12 +374,18 @@ Either type can use these optional pieces:
 | `shifts$label` | The shift's name in the workbook key and calendars | |
 | `shifts$area` | Where the shift works, e.g. `ICU` or `Theatres`. The rota groups and colours shifts by area; blank means the shift's role. | |
 | `patterns` sheet | Blocks a slot is worked in within a Mon–Sun week (`pattern_id`, `slot`, `days` such as `Mon;Tue;Wed;Thu`, `open_to`) | `PATTERNS`, `PATTERN_UNPREFERRED` |
-| `preferences` sheet | Standing preferences with a weight each: `prefer_shift`, `avoid_shift`, `day_off`, `prefer_pattern`, `avoid_pattern` | `PREFERENCES` |
+| `preferences` sheet | Standing preferences with a weight each: `prefer_shift`, `avoid_shift`, `day_off`, `avoid_shift_day` (one shift on one weekday, such as `2ND:Mon`; a 24-hour shift filling the 2nd on counts), `prefer_pattern`, `avoid_pattern`. Optional `start_date` and `end_date` limit a preference to part of the rota, e.g. 7-day weeks only outside the summer. | `PREFERENCES` |
 | `sequences` sheet | `to_shift` worked `days_after` days after `from_shift`, e.g. no 1st on the day before a night. A blank weight makes the row hard. | `SEQUENCE`, `SEQUENCE_SOFT` |
 | `pattern_sequences` sheet | `to_pattern` worked in full the week after `from_pattern`, e.g. 1st on Fri–Sun then Mon–Thu (7 days running across the weekend), with a weight per row | `PATTERN_SEQUENCE` |
 | `block_rest` sheet | Hours off before and after a big block: a `pattern_id` worked on every one of its days with the listed `shifts` (blank: any shift filling its slot), e.g. 48 h either side of a 7-day 1st-on week or a night block all as 24-hour shifts (`rest_before_h`, `rest_after_h`) | `BLOCK_REST` |
 | `fair_shares` sheet | Kinds of work each shared out in proportion to WTE × weeks in post, with a weight each: the cover slots counted (`shifts`, blank for every on-call slot), the `day_types` (blank for all), and the `measure`, `count` (shifts) or `pa` (programmed activities from `cover$pa`). E.g. 1st on, weekend days, weekend nights, bank holidays and total PAs. A 24-hour shift counts for each slot it fills. `summarise_doctors()` adds each row's total and fair share. | `FAIR_SHARES` |
+| `fair_shares$hard_within` | Makes a share hard: each doctor within this many shifts (or PAs) of their fair share | `SHARE_LIMITS` |
+| `share_targets` sheet | Each doctor's target for a `fair_shares` row (`doctor_id`, `share_id`, `target`), such as job-planned PAs. The share follows the targets' proportions, scaled to what the rota needs, in place of WTE; a doctor with no row gets 0. | `FAIR_SHARES` |
 | `cover$pa` | Programmed activities one shift is worth on that day type, for `fair_shares` rows measured in `pa` | `FAIR_SHARES` |
+| `requests$firm` | `Y` makes a `no_oncall`, `no_night`, `no_day` or `no_weekend` request firm: never broken, like approved leave | `REQUESTS_FIRM` |
+| `staff$consec_weekends_ok` | `Y`: happy to work weekends back to back, so `CONSEC_WEEKENDS` leaves them out | `CONSEC_WEEKENDS` |
+| `staff$consec_night_weeks_ok` | `Y`: happy to work nights (or 24-hour shifts) in two weeks running, so `CONSEC_NIGHT_WEEKS` leaves them out | `CONSEC_NIGHT_WEEKS` |
+| `apart` sheet | Pairs of doctors kept apart (`doctor_a`, `doctor_b`, `shifts`): while either works one of the `shifts`, the other works nothing starting that day, e.g. one parent home while the other is on nights. Blank `shifts`: any shift. | `APART` |
 | `staff$weekend_one_in` | A doctor's own weekend limit, 1 in N, in place of the `WEEKEND_MAX` and `WEEKEND_TARGET` values; 1 means no limit. For a doctor happy to work more weekends. | `WEEKEND_MAX`, `WEEKEND_TARGET` |
 
 ## 📋 Rule catalogue
@@ -408,6 +414,8 @@ code. The contract rules, their parameters and sources are in
 | `COMPETENCY`, `IN_POST`, `PLACEMENT` | Only roles a doctor is signed off for, only while in post, only roles allowed by their current placement |
 | `LEAVE_APPROVED`, `NIGHTS_EXEMPT` | Approved leave is never overwritten; nights-exempt doctors never work nights |
 | `PREFERENCE_ONLY`, `SEQUENCE` | Preference-only shifts and patterns; hard shift sequences |
+| `SHARE_LIMITS` | Each doctor within `hard_within` of their fair share, for `fair_shares` rows with one |
+| `REQUESTS_FIRM`, `APART` | Firm requests never broken; doctors in the `apart` sheet never at work the day the other works a listed shift |
 
 **Soft**, each costing its weight per occurrence:
 
@@ -427,7 +435,9 @@ code. The contract rules, their parameters and sources are in
 | `PATTERNS`, `PATTERN_UNPREFERRED` | Each day of a slot outside a block; each week of a preference-only block worked by someone who didn't ask for it |
 | `PATTERN_SEQUENCE` | Each pair of patterns in the `pattern_sequences` sheet worked back to back, × the row's weight |
 | `BLOCK_REST` | Each shift in the rest before or after a big block in the `block_rest` sheet. Weighted high (1000) so it only gives way when nothing else fits. |
-| `CONSEC_NIGHT_WEEKS` | Each pair of Mon–Sun weeks running with nights (or 24-hour shifts) in both |
+| `CONSEC_NIGHT_WEEKS` | Each pair of Mon–Sun weeks running with nights (or 24-hour shifts) in both, except for doctors with `consec_night_weeks_ok` |
+| `ONCALL_WEEKS` | Each Mon–Sun week a doctor works any on-call shift, so on-call work bunches into fewer weeks, leaving whole weeks free (off by default) |
+| `CONSEC_WEEKENDS` | Each pair of weekends worked back to back (a Friday night counts, as it ends on Saturday), except for doctors with `consec_weekends_ok` (off by default) |
 | `SEQUENCE_SOFT` | Each soft shift sequence broken |
 
 ## ⚙️ Technical methods

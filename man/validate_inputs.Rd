@@ -38,9 +38,14 @@ their start and end times
 shifts sheet's \code{covers} column and the \code{patterns}, \code{preferences},
 \code{sequences}, \code{pattern_sequences} and \code{block_rest} sheets
 \item a \code{weekend_one_in} below 1 in the staff sheet
+\item a preference that ends before it starts
+\item a firm \code{prefer_oncall} request, and in the \code{apart} sheet unknown
+doctors or shift codes, or a doctor paired with themselves
 \item in the \code{fair_shares} sheet: blank or repeated IDs, IDs that clash with
 a column of \code{\link[=summarise_doctors]{summarise_doctors()}}, unknown shift codes, day types or
-measures, and PA shares counting a cover row with no \code{pa} value
+measures, PA shares counting a cover row with no \code{pa} value, and a
+negative \code{hard_within}; in \code{share_targets}, unknown doctors or shares
+and targets that are blank or below 0
 }
 }
 \examples{

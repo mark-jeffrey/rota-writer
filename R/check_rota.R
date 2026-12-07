@@ -552,15 +552,17 @@ check_nights <- function(si, inputs) {
   )
 }
 
-# Each pair of whole Monday-Sunday weeks running with a night in both
+# Each pair of whole Monday-Sunday weeks running with a night in both, for
+# doctors without consec_night_weeks_ok
 check_consec_night_weeks <- function(si, inputs) {
   # Skipped for workbooks without the rule, as it is on when unlisted for residents
   if (!"CONSEC_NIGHT_WEEKS" %in% inputs$rules$rule_id) {
     return(NULL)
   }
   mondays <- inputs$period$start + rota_weeks(inputs) - 1
+  ok <- inputs$staff$doctor_id[inputs$staff$consec_night_weeks_ok %in% TRUE]
   weeks <- si |>
-    filter(is_night) |>
+    filter(is_night, !doctor_id %in% ok) |>
     distinct(doctor_id, monday = date - lubridate::wday(date, week_start = 1) + 1) |>
     filter(monday %in% mondays)
   weeks |>
@@ -634,6 +636,36 @@ weekends_worked <- function(si) {
     distinct(doctor_id, sat)
 }
 
+# Each whole Mon-Sun week in the rota with any on-call shift
+check_oncall_weeks <- function(si, inputs) {
+  # Skipped for workbooks without the rule, as it is on when unlisted for residents
+  if (!"ONCALL_WEEKS" %in% inputs$rules$rule_id) {
+    return(NULL)
+  }
+  mondays <- inputs$period$start + rota_weeks(inputs) - 1
+  si |>
+    filter(is_on_call) |>
+    distinct(doctor_id, monday = date - lubridate::wday(date, week_start = 1) + 1) |>
+    filter(monday %in% mondays) |>
+    with(violations("ONCALL_WEEKS", doctor_id, monday, monday + 6, detail = "On call this week"))
+}
+
+# Each pair of weekends worked back to back, for doctors without
+# consec_weekends_ok, both weekends wholly in the rota period
+check_consec_weekends <- function(si, inputs) {
+  # Skipped for workbooks without the rule, as it is on when unlisted for residents
+  if (!"CONSEC_WEEKENDS" %in% inputs$rules$rule_id) {
+    return(NULL)
+  }
+  ok <- inputs$staff$doctor_id[inputs$staff$consec_weekends_ok %in% TRUE]
+  worked <- weekends_worked(si) |>
+    filter(!doctor_id %in% ok, sat >= inputs$period$start, sat + 1 <= inputs$period$end)
+  worked |>
+    semi_join(transmute(worked, doctor_id, sat = sat - 7), by = c("doctor_id", "sat")) |>
+    with(violations("CONSEC_WEEKENDS", doctor_id, sat, sat + 8,
+                    detail = "Works two weekends running"))
+}
+
 floor_saturday <- function(date) {
   lubridate::floor_date(date, "week", week_start = 6)
 }
@@ -678,24 +710,28 @@ check_weekends <- function(si, inputs) {
 # Requests ---------------------------------------------------------------
 
 check_requests <- function(si, inputs) {
+  day_codes <- day_shift_codes(inputs$shifts)
   day_flags <- si |>
-    summarise(on_call = any(is_on_call), night = any(is_night), .by = c(doctor_id, date))
+    summarise(on_call = any(is_on_call), night = any(is_night), day = any(code %in% day_codes),
+              .by = c(doctor_id, date))
   weekends <- mutate(weekends_worked(si), weekend = TRUE)
 
   inputs$requests |>
-    mutate(sat = floor_saturday(date)) |>
+    mutate(firm = firm_requests(inputs$requests), sat = floor_saturday(date)) |>
     left_join(day_flags, by = c("doctor_id", "date")) |>
     left_join(weekends, by = c("doctor_id", "sat")) |>
-    mutate(across(c(on_call, night, weekend), \(x) coalesce(x, FALSE))) |>
+    mutate(across(c(on_call, night, day, weekend), \(x) coalesce(x, FALSE))) |>
     filter(case_when(
       request == "no_oncall"     ~ on_call,
       request == "no_night"      ~ night,
+      request == "no_day"        ~ day,
       request == "no_weekend"    ~ weekend,
       request == "prefer_oncall" ~ !on_call,
       .default = FALSE
     )) |>
-    with(violations("REQUESTS", doctor_id, date,
-                    detail = paste("Request not met:", request), weight = weight))
+    with(violations(if_else(firm, "REQUESTS_FIRM", "REQUESTS"), doctor_id, date,
+                    detail = paste(if_else(firm, "Firm request not met:", "Request not met:"), request),
+                    weight = if_else(firm, NA_real_, weight)))
 }
 
 # Per-doctor summary -----------------------------------------------------
@@ -728,6 +764,12 @@ check_requests <- function(si, inputs) {
 #'       several cover slots (its `covers`) counts once per slot, so a 24-hour
 #'       2nd on into the night is two on-calls. A weekend is worked if any
 #'       shift falls between 00:00 Saturday and 24:00 Sunday.}
+#'     \item{oncall_frequency}{N in "on call 1 day in N": the days in post
+#'       divided by the days with an on-call shift starting (a night counts
+#'       on the day it starts). Blank if none was worked.}
+#'     \item{weekend_frequency}{N in "1 weekend in N": the weekends wholly in
+#'       post divided by the weekends worked (as counted for `weekends`).
+#'       Blank if none was worked.}
 #'     \item{fair_on_calls, fair_nights, fair_weekends}{WTE-weighted fair
 #'       share of the pool's total. Nights-exempt doctors have no share of
 #'       the nights.}
@@ -826,6 +868,11 @@ doctor_summary <- function(si, inputs) {
     summarise(hours = sum(hours), on_calls = sum(is_on_call * n_slots), nights = sum(is_night),
               .by = doctor_id)
   weekends <- count(weekends_worked(si), doctor_id, name = "weekends")
+  oncall_days <- si |>
+    filter(is_on_call) |>
+    distinct(doctor_id, date) |>
+    count(doctor_id, name = "oncall_days")
+  in_post <- count(counted_weekends(inputs), doctor_id, name = "weekends_in_post")
 
   inputs$staff |>
     mutate(contracted_hours = contracted_hours(inputs), pool = staff_pool(inputs)) |>
@@ -837,6 +884,8 @@ doctor_summary <- function(si, inputs) {
     ) |>
     left_join(counts, by = "doctor_id") |>
     left_join(weekends, by = "doctor_id") |>
+    left_join(in_post, by = "doctor_id") |>
+    left_join(oncall_days, by = "doctor_id") |>
     left_join(leave_hours(inputs), by = "doctor_id") |>
     relocate(leave_hours, .after = hours) |>
     mutate(
@@ -849,42 +898,67 @@ doctor_summary <- function(si, inputs) {
       fair_nights = night_share / sum(night_share) * sum(nights),
       fair_weekends = share * sum(weekends),
       across(c(fair_on_calls, fair_nights, fair_weekends), \(x) round(x, 1)),
+      # 1 weekend in N, e.g. for an on-call supplement; blank if none worked
+      weekend_frequency = if_else(weekends > 0, round(coalesce(weekends_in_post, 0) / weekends, 1), NA_real_),
+      # 1 day in N with an on-call shift starting
+      oncall_frequency = if_else(coalesce(oncall_days, 0) > 0, round(weeks_in_post * 7 / oncall_days, 1),
+                                 NA_real_),
       .by = pool
     ) |>
-    select(-share, -night_share, -nights_exempt) |>
+    relocate(oncall_frequency, .after = on_calls) |>
+    relocate(weekend_frequency, .after = weekends) |>
+    select(-share, -night_share, -nights_exempt, -weekends_in_post, -oncall_days) |>
     left_join(slot_summary(si, inputs), by = "doctor_id") |>
     left_join(fair_share_summary(si, inputs), by = "doctor_id")
 }
 
 # With FAIR_SHARES on: for each row of the fair_shares sheet, each doctor's
-# total (shifts, or PAs from the cover sheet) and their fair share, split by
-# WTE x weeks in post within the pool among doctors who can work any of the
-# row's slots. Worked out from the rota's own dates and slots, not the model.
+# total (shifts, or PAs from the cover sheet) and their fair share, split
+# within the pool among doctors who can work any of the row's slots, in
+# proportion to their targets in the share_targets sheet or else to WTE x
+# weeks in post. Worked out from the rota's own dates and slots, not the model.
 fair_share_summary <- function(si, inputs) {
   if (!rule_on(inputs, "FAIR_SHARES") || nrow(inputs$fair_shares) == 0) {
     return(select(inputs$staff, doctor_id))
   }
+  ids <- unique(fair_share_slots(inputs)$share_id)
+  fair_share_table(si, inputs) |>
+    mutate(n = round(n, 2), fair = round(fair, 1), share_id = factor(share_id, levels = ids)) |>
+    arrange(share_id) |>
+    pivot_wider(id_cols = doctor_id, names_from = share_id, values_from = c(n, fair),
+                names_glue = "{if_else(.value == 'n', '', 'fair_')}{share_id}", values_fill = 0) |>
+    right_join(select(inputs$staff, doctor_id), by = "doctor_id")
+}
+
+# One row per doctor and fair_shares row: total `n`, fair share `fair` and
+# the row's `hard_within`, unrounded
+fair_share_table <- function(si, inputs) {
   rows <- fair_share_slots(inputs)
   totals <- rota_slots(si, inputs) |>
     mutate(day_type = day_type(date, inputs)) |>
     inner_join(select(rows, share_id, slot, day_type, size), by = c("slot", "day_type"),
                relationship = "many-to-many") |>
     summarise(n = sum(size), .by = c(doctor_id, share_id))
-  ids <- unique(rows$share_id)
 
-  fair_share_members(inputs) |>
-    left_join(select(inputs$staff, doctor_id, wte, start_date, end_date), by = "doctor_id") |>
-    mutate(pool = staff_pool(inputs)[match(doctor_id, inputs$staff$doctor_id)],
-           weeks = as.numeric(pmin(end_date, inputs$period$end) -
-                                pmax(start_date, inputs$period$start) + 1) / 7) |>
+  share_basis(inputs) |>
+    mutate(pool = staff_pool(inputs)[match(doctor_id, inputs$staff$doctor_id)]) |>
     left_join(totals, by = c("doctor_id", "share_id")) |>
-    mutate(n = round(coalesce(n, 0), 2),
-           fair = round(wte * weeks / sum(wte * weeks) * sum(n), 1), .by = c(pool, share_id)) |>
-    mutate(share_id = factor(share_id, levels = ids)) |>
-    arrange(share_id) |>
-    pivot_wider(id_cols = doctor_id, names_from = share_id, values_from = c(n, fair),
-                names_glue = "{if_else(.value == 'n', '', 'fair_')}{share_id}", values_fill = 0) |>
-    right_join(select(inputs$staff, doctor_id), by = "doctor_id")
+    mutate(n = coalesce(n, 0),
+           fair = if (sum(basis) > 0) basis / sum(basis) * sum(n) else 0, .by = c(pool, share_id)) |>
+    left_join(distinct(rows, share_id, hard_within), by = "share_id")
+}
+
+# Each doctor's total further than hard_within from their fair share, for
+# fair_shares rows with a hard_within
+check_share_limits <- function(si, inputs) {
+  if (!rule_on(inputs, "FAIR_SHARES") || !any(!is.na(inputs$fair_shares$hard_within))) {
+    return(NULL)
+  }
+  fair_share_table(si, inputs) |>
+    filter(!is.na(hard_within), abs(n - fair) > hard_within + 1e-6) |>
+    with(violations("SHARE_LIMITS", doctor_id, inputs$period$start, inputs$period$end,
+                    detail = sprintf("%s: %g against a fair share of %.1f (allowed within %g)",
+                                     share_id, round(n, 2), fair, hard_within)))
 }
 
 # Doctors who share each row of the fair_shares sheet: in post at some point

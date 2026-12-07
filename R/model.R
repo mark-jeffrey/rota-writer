@@ -243,10 +243,40 @@ shift_vars <- function(inputs, shifts) {
       filter(!(end_h > 24 & paste(doctor_id, date + 1) %in% paste(on_leave$doctor_id, on_leave$date)))
   }
 
+  if (rule_on(inputs, "REQUESTS_FIRM")) {
+    x <- drop_firm_requests(x, inputs)
+  }
+
   x |>
     distinct(doctor_id, date, shift_code, .keep_all = TRUE) |>
     mutate(t = as.integer(date - inputs$period$start) + 1L) |>
     arrange(t, shift_code, doctor_id)
+}
+
+# Leave out the shifts a firm request rules out: on-calls, nights or day
+# shifts starting on its date, or any shift touching its weekend
+drop_firm_requests <- function(x, inputs) {
+  firm <- inputs$requests[firm_requests(inputs$requests), ]
+  if (nrow(firm) == 0) {
+    return(x)
+  }
+  x <- mutate(x, row = row_number())
+  on_date <- \(type) filter(firm, request == type) |> distinct(doctor_id, date)
+  weekends <- firm |>
+    filter(request == "no_weekend") |>
+    distinct(doctor_id, sat = floor_saturday(date))
+  out <- c(
+    semi_join(filter(x, is_on_call), on_date("no_oncall"), by = c("doctor_id", "date"))$row,
+    semi_join(filter(x, is_night), on_date("no_night"), by = c("doctor_id", "date"))$row,
+    semi_join(filter(x, shift_code %in% day_shift_codes(inputs$shifts)), on_date("no_day"),
+              by = c("doctor_id", "date"))$row,
+    weekend_touches(mutate(x, j = row)) |>
+      semi_join(weekends, by = c("doctor_id", "sat")) |>
+      pull(x_j)
+  )
+  x |>
+    filter(!row %in% out) |>
+    select(-row)
 }
 
 # One indicator per doctor and weekend counted by WEEKEND_MAX: the weekends

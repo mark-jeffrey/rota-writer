@@ -45,22 +45,31 @@ doctor_patterns <- function(inputs) {
 # Cost of each block a doctor works, from their preferences (before the
 # PREFERENCES rule weight): avoid_pattern costs its weight per block, and
 # prefer_pattern costs its weight per block of any other pattern for the same
-# slot
-block_costs <- function(inputs) {
-  prefs <- mutate(inputs$preferences, weight = coalesce(weight, 1))
+# slot. `blocks` has doctor_id, pattern_id and monday (the block's week); the
+# result adds `cost`, from the preferences whose dates hold that Monday.
+block_costs <- function(blocks, inputs) {
+  prefs <- inputs$preferences |>
+    mutate(weight = coalesce(weight, 1)) |>
+    preference_dates()
   pats <- distinct(pattern_days(inputs), pattern_id, slot)
   avoid <- prefs |>
     filter(preference == "avoid_pattern") |>
-    transmute(doctor_id, pattern_id = value, cost = weight)
+    transmute(doctor_id, pattern_id = value, cost = weight, from, to)
   prefer <- prefs |>
     filter(preference == "prefer_pattern") |>
-    transmute(doctor_id, preferred = value, cost = weight) |>
+    transmute(doctor_id, preferred = value, cost = weight, from, to) |>
     inner_join(pats, by = c(preferred = "pattern_id")) |>
     inner_join(pats, by = "slot", relationship = "many-to-many") |>
     filter(pattern_id != preferred) |>
-    select(doctor_id, pattern_id, cost)
-  bind_rows(avoid, prefer) |>
-    summarise(cost = sum(cost), .by = c(doctor_id, pattern_id))
+    select(doctor_id, pattern_id, cost, from, to)
+  costs <- bind_rows(avoid, prefer)
+  blocks |>
+    distinct(doctor_id, pattern_id, monday) |>
+    inner_join(costs, by = c("doctor_id", "pattern_id"), relationship = "many-to-many") |>
+    filter(monday >= from, monday <= to) |>
+    summarise(cost = sum(cost), .by = c(doctor_id, pattern_id, monday)) |>
+    right_join(blocks, by = c("doctor_id", "pattern_id", "monday")) |>
+    mutate(cost = coalesce(cost, 0))
 }
 
 # Day index t of the Monday of each whole week in the rota
@@ -96,7 +105,8 @@ patterns_part <- function(x, inputs) {
   }
   blocks <- block_days |>
     distinct(aux, doctor_id, pattern_id, week, len) |>
-    left_join(block_costs(inputs), by = c("doctor_id", "pattern_id"))
+    mutate(monday = inputs$period$start + week - 1L) |>
+    block_costs(inputs)
   preference_weight <- soft_weight(inputs, "PREFERENCES")
 
   list(
@@ -130,9 +140,7 @@ check_patterns <- function(si, inputs) {
   mondays <- inputs$period$start + rota_weeks(inputs) - 1
 
   allowed <- doctor_patterns(inputs) |>
-    inner_join(summarise(days, mask = sum(2^offset), .by = pattern_id), by = "pattern_id") |>
-    left_join(block_costs(inputs), by = c("doctor_id", "pattern_id")) |>
-    mutate(cost = coalesce(cost, 0))
+    inner_join(summarise(days, mask = sum(2^offset), .by = pattern_id), by = "pattern_id")
   weeks <- rota_slots(si, inputs) |>
     filter(slot %in% days$slot) |>
     distinct(doctor_id, slot, date) |>
@@ -141,9 +149,11 @@ check_patterns <- function(si, inputs) {
 
   pmap(weeks, \(doctor_id, slot, monday, mask) {
     candidates <- if (monday %in% mondays) {
-      allowed[allowed$doctor_id == doctor_id & allowed$slot == slot, ]
+      allowed[allowed$doctor_id == doctor_id & allowed$slot == slot, ] |>
+        mutate(monday = .env$monday) |>
+        block_costs(inputs)
     } else {
-      allowed[0, ]
+      mutate(allowed[0, ], monday = as.Date(character()), cost = numeric())
     }
     best <- split_into_blocks(mask, as.integer(candidates$mask), candidates$cost * preference_weight,
                               day_cost)

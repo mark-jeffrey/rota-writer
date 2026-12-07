@@ -20,8 +20,9 @@ the \code{rota_type} setting:
 }
 
 Either may add \code{patterns}, \code{preferences}, \code{sequences},
-\code{pattern_sequences}, \code{block_rest} and \code{fair_shares} sheets. Sheets left out are read as
-empty. A front sheet named \code{about}, describing the workbook for people,
+\code{pattern_sequences}, \code{block_rest}, \code{fair_shares}, \code{share_targets} and
+\code{apart} sheets.
+Sheets left out are read as empty. A front sheet named \code{about}, describing the workbook for people,
 is skipped. Sheets may be in any order.}
 }
 \value{

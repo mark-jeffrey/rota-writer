@@ -129,3 +129,52 @@ test_that("a doctor's own weekend_one_in replaces the weekend limit in the check
   expect_equal(limit("C01"), 3)
   expect_equal(limit("C03"), 1)
 })
+
+test_that("share_targets set each doctor's share in proportion to their target, not WTE", {
+  inputs <- with_fair_shares(consultant_inputs(weeks = 2))
+  ids <- inputs$staff$doctor_id
+  # C01 is allocated twice C02's 1st on, and nobody else any
+  inputs$share_targets <- tibble::tibble(doctor_id = c("C01", "C02"), share_id = "FIRST",
+                                         target = c(20, 10))
+  rota <- rota_of(c("C01", "C02", "C03", "C04"), as.Date("2027-02-01") + c(0, 0, 0, 5),
+                  c("1ST", "2ND", "NIGHT", "2ND"))
+  d <- summarise_doctors(rota, inputs)
+  expect_equal(d$fair_FIRST[d$doctor_id == "C01"], round(2 / 3, 1))
+  expect_equal(d$fair_FIRST[d$doctor_id == "C02"], round(1 / 3, 1))
+  expect_true(all(d$fair_FIRST[!d$doctor_id %in% c("C01", "C02")] == 0))
+  # Rows without targets still follow WTE
+  expect_gt(d$fair_WE_DAYS[d$doctor_id == "C03"], 0)
+
+  inputs$share_targets$doctor_id[1] <- "C99"
+  inputs$share_targets$share_id[2] <- "SECONDS"
+  problems <- validate_inputs(inputs)$problem
+  expect_true(any(grepl("Unknown doctor_id: C99", problems)))
+  expect_true(any(grepl("Unknown share_id .*SECONDS", problems)))
+})
+
+test_that("hard_within makes a share hard in the checker and the solver", {
+  inputs <- with_fair_shares(consultant_inputs(weeks = 2))
+  inputs$rules <- dplyr::bind_rows(
+    inputs$rules, tibble::tibble(rule_id = "SHARE_LIMITS", hard_soft = "hard", enabled = TRUE)
+  )
+  inputs$fair_shares$hard_within <- c(1, NA, NA, NA, NA)
+  # All 1st on to C01 and C02, two to one
+  inputs$share_targets <- tibble::tibble(doctor_id = c("C01", "C02"), share_id = "FIRST",
+                                         target = c(2, 1))
+
+  # C03 works two 1st on with no target: a hard breach. C01 has 1 against 2/3 of 3: fine
+  rota <- rota_of(c("C01", "C03", "C03"), c("2027-02-01", "2027-02-02", "2027-02-03"), "1ST")
+  v <- check_rota(rota, inputs)
+  limits <- v[v$rule_id == "SHARE_LIMITS", ]
+  expect_equal(limits$doctor_id, "C03")
+  expect_equal(limits$hard_soft, "hard")
+
+  model <- build_rota_model(inputs)
+  expect_true(any(model$rows$rule == "SHARE_LIMITS"))
+  solution <- solve_rota(inputs, time_limit = 30)
+  d <- summarise_doctors(solution$rota, inputs)
+  # Others may take a 1st on each (within 1 of none), but no more
+  expect_gte(sum(d$FIRST[d$doctor_id %in% c("C01", "C02")]), 10)
+  expect_lte(max(abs(d$FIRST - d$fair_FIRST)), 1 + 0.1)
+  expect_equal(nrow(dplyr::filter(check_rota(solution$rota, inputs), hard_soft == "hard")), 0)
+})

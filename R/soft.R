@@ -57,7 +57,9 @@ requests_part <- function(x, weekend, inputs) {
   if (weight == 0 || nrow(inputs$requests) == 0) {
     return(NULL)
   }
+  # Firm requests are hard (REQUESTS_FIRM), applied in shift_vars()
   requests <- inputs$requests |>
+    filter(!firm_requests(inputs$requests)) |>
     transmute(doctor_id, date, request, penalty = coalesce(weight, 1) * .env$weight)
   on_date <- function(type, keep) {
     requests |>
@@ -71,6 +73,7 @@ requests_part <- function(x, weekend, inputs) {
     costs = bind_rows(
       on_date("no_oncall", is_on_call) |> transmute(j, coef = penalty),
       on_date("no_night", is_night) |> transmute(j, coef = penalty),
+      on_date("no_day", shift_code %in% day_shift_codes(inputs$shifts)) |> transmute(j, coef = penalty),
       on_date("prefer_oncall", is_on_call) |> transmute(j, coef = -penalty),
       requests |>
         filter(request == "no_weekend") |>
@@ -173,9 +176,69 @@ single_night_part <- function(x, inputs, n_days) {
   )
 }
 
+# Mon-Sun weeks with any on-call work (per week), so that work bunches into
+# fewer weeks: shifts in weeks already worked, and whole weeks free. With
+# any[d, w] 1 if the doctor works an on-call shift in week w:
+#   any[d, w] >= x[d, t, s] for each on-call shift in the week
+oncall_weeks_part <- function(x, inputs) {
+  weight <- soft_weight(inputs, "ONCALL_WEEKS")
+  if (weight == 0) {
+    return(NULL)
+  }
+  shifts <- x |>
+    filter(is_on_call) |>
+    mutate(week = t - lubridate::wday(date, week_start = 1) + 1L) |>
+    filter(week %in% rota_weeks(inputs)) |>
+    mutate(aux = paste("ONCALL_WEEKS", doctor_id, week))
+  if (nrow(shifts) == 0) {
+    return(NULL)
+  }
+  weeks <- distinct(shifts, aux)
+  list(
+    vars = aux_vars(weeks$aux),
+    terms = bind_rows(
+      transmute(shifts, con = paste(aux, j), j, coef = 1),
+      transmute(shifts, con = paste(aux, j), aux, coef = -1)
+    ) |>
+      mutate(rule = "ONCALL_WEEKS", lo = -Inf, hi = 0),
+    costs = transmute(weeks, rule = "ONCALL_WEEKS", aux, coef = weight)
+  )
+}
+
+# Weekends worked back to back (per pair of weekends), for doctors without
+# consec_weekends_ok. With weekend[d, sat] 1 if the doctor works any time on
+# the weekend (Friday nights count; see weekend_terms()):
+#   pair[d, sat] >= weekend[d, sat] + weekend[d, sat + 7] - 1
+consec_weekends_part <- function(weekend, inputs) {
+  weight <- soft_weight(inputs, "CONSEC_WEEKENDS")
+  if (weight == 0) {
+    return(NULL)
+  }
+  ok <- inputs$staff$doctor_id[inputs$staff$consec_weekends_ok %in% TRUE]
+  weekend <- weekend |>
+    filter(!doctor_id %in% ok, sat >= inputs$period$start, sat + 1 <= inputs$period$end) |>
+    select(doctor_id, sat, j)
+  pairs <- weekend |>
+    inner_join(transmute(weekend, doctor_id, sat = sat - 7, next_j = j), by = c("doctor_id", "sat")) |>
+    mutate(aux = paste("CONSEC_WEEKENDS", doctor_id, sat))
+  if (nrow(pairs) == 0) {
+    return(NULL)
+  }
+  list(
+    vars = aux_vars(pairs$aux),
+    terms = bind_rows(
+      transmute(pairs, con = aux, j, coef = 1),
+      transmute(pairs, con = aux, j = next_j, coef = 1),
+      transmute(pairs, con = aux, aux, coef = -1)
+    ) |>
+      mutate(rule = "CONSEC_WEEKENDS", lo = -Inf, hi = 1),
+    costs = transmute(pairs, rule = "CONSEC_WEEKENDS", aux, coef = weight)
+  )
+}
+
 # Nights in two Monday-Sunday weeks running, such as night blocks back to
-# back (per pair of weeks). With any[d, w] 1 if the doctor works a night in
-# week w:
+# back (per pair of weeks), for doctors without consec_night_weeks_ok. With
+# any[d, w] 1 if the doctor works a night in week w:
 #   any[d, w] >= x[d, t, night] for each night in the week
 #   pair[d, w] >= any[d, w] + any[d, w + 1] - 1
 consec_night_weeks_part <- function(x, inputs) {
@@ -183,8 +246,9 @@ consec_night_weeks_part <- function(x, inputs) {
   if (weight == 0) {
     return(NULL)
   }
+  ok <- inputs$staff$doctor_id[inputs$staff$consec_night_weeks_ok %in% TRUE]
   nights <- x |>
-    filter(is_night) |>
+    filter(is_night, !doctor_id %in% ok) |>
     mutate(week = t - lubridate::wday(date, week_start = 1) + 1L) |>
     filter(week %in% rota_weeks(inputs))
   weeks <- distinct(nights, doctor_id, week) |>
@@ -375,8 +439,12 @@ split_weekend_part <- function(x, inputs) {
 #
 # Items may have a `group` column (e.g. the cover slot for FAIR_SLOTS) to
 # share each group separately.
+#
+# `members` may carry a `basis` to share in proportion to (default WTE x
+# weeks in post). With `within`, each doctor's count must also be within that
+# much of their share (rule SHARE_LIMITS, hard).
 fair_part <- function(items, inputs, rule, steps = 3, weight = soft_weight(inputs, rule),
-                      members = NULL) {
+                      members = NULL, within = NA_real_) {
   if (weight == 0 || nrow(items) == 0) {
     return(NULL)
   }
@@ -388,12 +456,17 @@ fair_part <- function(items, inputs, rule, steps = 3, weight = soft_weight(input
     items$size <- 1
   }
   in_group <- \(key, group) if_else(group == "", key, paste(key, group))
+  members <- members %||% distinct(items, doctor_id, group)
+  if (!"basis" %in% names(members)) {
+    members$basis <- NA_real_
+  }
   share <- inputs$staff |>
     mutate(pool = staff_pool(inputs)) |>
-    inner_join(members %||% distinct(items, doctor_id, group), by = "doctor_id") |>
+    inner_join(members, by = "doctor_id") |>
     mutate(
       weeks = as.numeric(pmin(end_date, inputs$period$end) - pmax(start_date, inputs$period$start) + 1) / 7,
-      share = wte * weeks / sum(wte * weeks),
+      basis = coalesce(basis, wte * weeks),
+      share = if (sum(basis) > 0) basis / sum(basis) else 0,
       .by = c(pool, group)
     ) |>
     transmute(doctor_id, group, share, con = in_group(paste(rule, doctor_id), group),
@@ -417,9 +490,23 @@ fair_part <- function(items, inputs, rule, steps = 3, weight = soft_weight(input
       transmute(share, con, aux = total, coef = -share),
       transmute(segments, con, aux, coef = -dir)
     ) |>
-      mutate(rule = rule, lo = 0, hi = 0),
+      mutate(rule = rule, lo = 0, hi = 0) |>
+      bind_rows(share_limit_terms(items, share, within, inputs)),
     costs = transmute(segments, rule = rule, aux, coef = cost)
   )
+}
+
+# -within <= count - share x pool total <= within, for SHARE_LIMITS
+share_limit_terms <- function(items, share, within, inputs) {
+  if (is.na(within) || !rule_on(inputs, "SHARE_LIMITS")) {
+    return(NULL)
+  }
+  limit <- \(con) paste("SHARE_LIMITS", con)
+  bind_rows(
+    transmute(items, con = limit(con), j, coef = size),
+    transmute(share, con = limit(con), aux = total, coef = -share)
+  ) |>
+    mutate(rule = "SHARE_LIMITS", lo = -within, hi = within)
 }
 
 # One fairness part per row of the fair_shares sheet, each with its own
@@ -438,15 +525,15 @@ fair_shares_part <- function(x, inputs) {
     inner_join(select(rows, share_id, slot, day_type, size), by = c("slot", "day_type"),
                relationship = "many-to-many") |>
     mutate(group = share_id)
-  members <- fair_share_members(inputs) |>
-    transmute(doctor_id, group = share_id)
+  members <- share_basis(inputs) |>
+    transmute(doctor_id, group = share_id, basis)
 
   parts <- rows |>
-    distinct(share_id, weight) |>
-    pmap(\(share_id, weight) {
+    distinct(share_id, weight, hard_within) |>
+    pmap(\(share_id, weight, hard_within) {
       fair_part(filter(items, group == share_id), inputs, "FAIR_SHARES",
                 weight = weight * soft_weight(inputs, "FAIR_SHARES"),
-                members = filter(members, group == share_id))
+                members = filter(members, group == share_id), within = hard_within)
     }) |>
     compact()
   list(

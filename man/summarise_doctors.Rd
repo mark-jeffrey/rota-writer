@@ -35,6 +35,12 @@ what \code{AVG_HOURS} limits and what \code{contracted_hours} is compared with.}
 several cover slots (its \code{covers}) counts once per slot, so a 24-hour
 2nd on into the night is two on-calls. A weekend is worked if any
 shift falls between 00:00 Saturday and 24:00 Sunday.}
+\item{oncall_frequency}{N in "on call 1 day in N": the days in post
+divided by the days with an on-call shift starting (a night counts
+on the day it starts). Blank if none was worked.}
+\item{weekend_frequency}{N in "1 weekend in N": the weekends wholly in
+post divided by the weekends worked (as counted for \code{weekends}).
+Blank if none was worked.}
 \item{fair_on_calls, fair_nights, fair_weekends}{WTE-weighted fair
 share of the pool's total. Nights-exempt doctors have no share of
 the nights.}

@@ -22,9 +22,10 @@ usable_workers <- function(workers) {
 search_parallel <- function(model, solve, best, search, workers, time_left, report,
                             stop_now) {
   cluster <- start_workers(model, workers)
-  on.exit(parallel::stopCluster(cluster), add = TRUE)
+  on.exit(try(parallel::stopCluster(cluster), silent = TRUE), add = TRUE)
 
   round <- 0
+  crashes <- 0
   stalled <- 0
   step_time <- 5
   while (time_left() > 1 && best$objective_value > 1e-6) {
@@ -34,7 +35,25 @@ search_parallel <- function(model, solve, best, search, workers, time_left, repo
     # A function with no enclosing data, so only these arguments are sent
     step <- worker_step
     environment(step) <- globalenv()
-    tried <- parallel::clusterApply(cluster, frees, step, limit, best$primal_solution)
+    tried <- tryCatch(
+      parallel::clusterApply(cluster, frees, step, limit, best$primal_solution),
+      error = \(e) e
+    )
+    # A worker can die inside the solver library; start fresh ones and carry
+    # on from the best rota so far, rather than lose the whole search
+    if (inherits(tried, "error")) {
+      crashes <- crashes + 1
+      try(parallel::stopCluster(cluster), silent = TRUE)
+      if (crashes > 3 || time_left() < 10) {
+        warning("The search stopped early: a solver process failed (", conditionMessage(tried),
+                "). The rota is the best found so far.", call. = FALSE)
+        cluster <- NULL
+        break
+      }
+      message("A solver process failed; restarting the workers and carrying on")
+      cluster <- start_workers(model, workers)
+      next
+    }
 
     combined <- combine_improvements(solve, model, best, tried, frees)
     if (combined$objective_value < best$objective_value - 1e-6) {

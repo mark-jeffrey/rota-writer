@@ -229,3 +229,23 @@ test_that("a solve on several cores is compliant", {
   v <- check_rota(solution$rota, inputs)
   expect_equal(sum(v$hard_soft == "hard"), 0)
 })
+
+test_that("a solve on several cores carries on when a solver process fails", {
+  skip_on_cran()
+  inputs <- two_weeks()
+  # The first round's workers fail, as a crash inside the solver library would
+  real <- parallel::clusterApply
+  calls <- 0
+  testthat::local_mocked_bindings(
+    clusterApply = function(...) {
+      calls <<- calls + 1
+      if (calls == 1) stop("error reading from connection")
+      real(...)
+    },
+    .package = "parallel"
+  )
+  expect_message(solution <- solve_rota(inputs, time_limit = 30, workers = 2), "restarting the workers")
+  expect_gt(calls, 1)
+  expect_equal(solution$status, "Feasible")
+  expect_equal(sum(check_rota(solution$rota, inputs)$hard_soft == "hard"), 0)
+})

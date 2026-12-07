@@ -1,7 +1,8 @@
 # Reading and validating the rota input workbook and rotas.
 
 yn_columns <- c("is_on_call", "is_night", "is_long", "is_late",
-                "nights_exempt", "opted_out_wtr", "enabled")
+                "nights_exempt", "opted_out_wtr", "enabled", "firm", "consec_weekends_ok",
+                "consec_night_weeks_ok")
 
 # Columns holding codes, matched whatever their case or spacing ("Approved ")
 code_columns <- list(leave = c("leave_type", "status"), requests = "request",
@@ -11,7 +12,8 @@ code_columns <- list(leave = c("leave_type", "status"), requests = "request",
 # column text, which would compare alphabetically.
 numeric_columns <- list(rules = c("value", "weight"),
                         staff = c("wte", "contracted_hours", "weekend_one_in"),
-                        shifts = "hours", requests = "weight", cover = "pa", fair_shares = "weight")
+                        shifts = "hours", requests = "weight", cover = "pa",
+                        fair_shares = c("weight", "hard_within"), share_targets = "target")
 
 leave_statuses <- c("approved", "requested")
 
@@ -40,8 +42,9 @@ leave_statuses <- c("approved", "requested")
 #'     `rota_example("icu-consultants")`.
 #'
 #'   Either may add `patterns`, `preferences`, `sequences`,
-#'   `pattern_sequences`, `block_rest` and `fair_shares` sheets. Sheets left out are read as
-#'   empty. A front sheet named `about`, describing the workbook for people,
+#'   `pattern_sequences`, `block_rest`, `fair_shares`, `share_targets` and
+#'   `apart` sheets.
+#'   Sheets left out are read as empty. A front sheet named `about`, describing the workbook for people,
 #'   is skipped. Sheets may be in any order.
 #'
 #' @returns A `rota_inputs` object: a named list with one tibble per sheet
@@ -300,9 +303,14 @@ read_rota <- function(path, sheet = "long") {
 #'   shifts sheet's `covers` column and the `patterns`, `preferences`,
 #'   `sequences`, `pattern_sequences` and `block_rest` sheets
 #' * a `weekend_one_in` below 1 in the staff sheet
+#' * a preference that ends before it starts
+#' * a firm `prefer_oncall` request, and in the `apart` sheet unknown
+#'   doctors or shift codes, or a doctor paired with themselves
 #' * in the `fair_shares` sheet: blank or repeated IDs, IDs that clash with
 #'   a column of [summarise_doctors()], unknown shift codes, day types or
-#'   measures, and PA shares counting a cover row with no `pa` value
+#'   measures, PA shares counting a cover row with no `pa` value, and a
+#'   negative `hard_within`; in `share_targets`, unknown doctors or shares
+#'   and targets that are blank or below 0
 #'
 #' @inheritParams check_rota
 #'
@@ -358,6 +366,9 @@ validate_inputs <- function(inputs) {
                    paste(request_types, collapse = ", "))),
     problem("requests", which(is.na(inputs$requests$date)),
             paste("Request has no date for", inputs$requests$doctor_id)),
+    problem("requests", which(firm_requests(inputs$requests) & inputs$requests$request == "prefer_oncall"),
+            paste0("prefer_oncall for ", inputs$requests$doctor_id, " on ", inputs$requests$date,
+                   " can't be firm: only no_oncall, no_night, no_day and no_weekend can")),
     problem("shifts", which(!good_times),
             paste0(shifts$shift_code, ": start and end should be times like 08:00 (they are ",
                    shifts$start, " and ", shifts$end, ")")),
@@ -376,9 +387,13 @@ validate_inputs <- function(inputs) {
             paste("Unknown grade:", inputs$skill_mix$min_grade)),
     if (rule_on(inputs, "PLACEMENT")) missing_placements(inputs),
     unknown_ids("preferences"),
+    problem("preferences", which(inputs$preferences$end_date < inputs$preferences$start_date),
+            paste0("Preference ", inputs$preferences$preference, " for ", inputs$preferences$doctor_id,
+                   " ends before it starts")),
     problem("staff", which(inputs$staff$weekend_one_in < 1),
             paste0("weekend_one_in for ", ids, " should be 1 or more (1: no weekend limit)")),
     validate_slots_and_patterns(inputs),
+    validate_apart(inputs),
     validate_fair_shares(inputs)
   ) |>
     list_rbind()
@@ -423,6 +438,9 @@ validate_slots_and_patterns <- function(inputs) {
     problem("preferences", bad, paste0("Unknown value for ", type, ": ", bad))
   }
   bad_types <- setdiff(prefs$preference, preference_types)
+  shift_days <- prefs$value[prefs$preference %in% "avoid_shift_day"]
+  parts <- split_shift_day(shift_days)
+  bad_shift_days <- shift_days[!parts$slot %in% slots | !parts$weekday %in% weekday_names]
   bad_slots <- setdiff(slots, codes)
   bad_pattern_slots <- setdiff(days$slot, codes)
   bad_days <- unique(days$pattern_id[is.na(days$offset)])
@@ -444,6 +462,9 @@ validate_slots_and_patterns <- function(inputs) {
     check_values("prefer_pattern", pattern_ids),
     check_values("avoid_pattern", pattern_ids),
     check_values("day_off", weekday_names),
+    problem("preferences", bad_shift_days,
+            paste0("Unknown value for avoid_shift_day: ", bad_shift_days,
+                   " (use a shift code and a weekday, such as 2ND:Mon)")),
     problem("sequences", bad_seq, paste("Unknown shift_code:", bad_seq)),
     problem("pattern_sequences", bad_pattern_seq, paste("Unknown pattern_id:", bad_pattern_seq)),
     problem("block_rest", bad_rest_patterns, paste("Unknown pattern_id:", bad_rest_patterns)),
@@ -452,6 +473,24 @@ validate_slots_and_patterns <- function(inputs) {
         lubridate::wday(inputs$period$start, week_start = 1) != 1) {
       problem("settings", 1, "rota_start should be a Monday, so blocks fill whole weeks")
     }
+  )
+}
+
+# The apart sheet: known doctors, two different ones, and known shift codes
+validate_apart <- function(inputs) {
+  apart <- inputs$apart
+  if (nrow(apart) == 0) {
+    return(NULL)
+  }
+  problem <- function(bad, msg) tibble::tibble(sheet = rep("apart", length(bad)), problem = msg)
+  bad_ids <- setdiff(c(apart$doctor_a, apart$doctor_b), inputs$staff$doctor_id)
+  same <- which(apart$doctor_a == apart$doctor_b)
+  slots <- stringr::str_trim(unlist(stringr::str_split(na.omit(as.character(apart$shifts)), ";")))
+  bad_slots <- setdiff(slots, shift_covers(inputs$shifts)$slot)
+  bind_rows(
+    problem(bad_ids, paste("Unknown doctor_id:", bad_ids)),
+    problem(same, paste("A doctor can't be kept apart from themselves:", apart$doctor_a[same])),
+    problem(bad_slots, paste("Unknown shift_code:", bad_slots))
   )
 }
 
@@ -467,13 +506,14 @@ validate_fair_shares <- function(inputs) {
   ids <- shares$share_id
   taken <- c("doctor_id", "grade", "pool", "wte", "contracted_hours", "opted_out_wtr", "from", "to",
              "weeks_in_post", "hours", "leave_hours", "avg_weekly_hours", "on_calls", "nights",
-             "weekends", inputs$shifts$shift_code)
+             "weekends", "weekend_frequency", "oncall_frequency", inputs$shifts$shift_code)
   dupes <- unique(ids[duplicated(ids) & !is.na(ids)])
   # Excel table headers ignore case, so NIGHTS clashes with nights
   clash <- ids[!is.na(ids) & tolower(ids) %in% tolower(taken)]
   bad_slots <- setdiff(split(shares$shifts), shift_covers(inputs$shifts)$slot)
   bad_days <- setdiff(split(shares$day_types), c("weekday", "weekend", "bank_holiday"))
   bad_measures <- setdiff(shares$measure, c("count", "pa", NA))
+  negative_within <- which(shares[["hard_within"]] < 0)
   no_pa <- tibble::tibble(slot = character(), day_type = character())
   if (length(c(bad_slots, bad_days, bad_measures)) == 0) {
     no_pa <- fair_share_slots(inputs) |>
@@ -489,7 +529,27 @@ validate_fair_shares <- function(inputs) {
     problem(bad_days, paste0("Unknown day type: ", bad_days, ". Use weekday, weekend or bank_holiday")),
     problem(bad_measures, paste0("Unknown measure: ", bad_measures, ". Use count or pa")),
     problem(no_pa$slot, paste0("The cover sheet has no pa value for ", no_pa$slot, " on a ",
-                               no_pa$day_type, ", which a share by PAs counts"))
+                               no_pa$day_type, ", which a share by PAs counts")),
+    problem(negative_within, paste(ids[negative_within], "has a negative hard_within")),
+    validate_share_targets(inputs)
+  )
+}
+
+# The share_targets sheet: known doctors and shares, targets of 0 or more
+validate_share_targets <- function(inputs) {
+  targets <- inputs$share_targets
+  if (nrow(targets) == 0) {
+    return(NULL)
+  }
+  problem <- function(bad, msg) tibble::tibble(sheet = rep("share_targets", length(bad)), problem = msg)
+  bad_ids <- setdiff(targets$doctor_id, inputs$staff$doctor_id)
+  bad_shares <- setdiff(targets$share_id, inputs$fair_shares$share_id)
+  negative <- which(is.na(targets$target) | targets$target < 0)
+  bind_rows(
+    problem(bad_ids, paste("Unknown doctor_id:", bad_ids)),
+    problem(bad_shares, paste("Unknown share_id (not in the fair_shares sheet):", bad_shares)),
+    problem(negative, paste0("Target for ", targets$doctor_id[negative], " in ", targets$share_id[negative],
+                             " should be 0 or more"))
   )
 }
 
